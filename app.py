@@ -1,15 +1,12 @@
 """
-Ruta del Calor - MVP Sprint 1 (prototipo Streamlit + Folium)
+Ruta del Calor - Visor territorial (Streamlit + Folium)
 Visor territorial con varias comunas a la vez y capas activables.
 
 - Límite comunal: data/processed/<comuna>.geojson (WGS84).
 - Manzanas con temperatura LST + Censo 2024: data/processed/<comuna>_censo_manzanas.geojson
 - Refugios (OpenStreetMap): data/processed/<comuna>_refugios.geojson
-  Si un archivo no existe para una comuna, esa capa no se muestra para ella.
 - Estaciones meteorológicas (RedMeteo): se consultan en vivo por internet
-  (scripts/estaciones_redmeteo.py), no hay archivo de datos.
-
-Al abrir el visor no hay comunas ni capas activas: la persona elige.
+  (scripts/estaciones_redmeteo.py).
 
 Ejecutar:  python -m streamlit run app.py
 """
@@ -28,8 +25,15 @@ from shapely.geometry import shape
 from shapely.ops import unary_union
 from streamlit_folium import st_folium
 
-# Estaciones RedMeteo (módulo del compañero). Si falta el archivo o una
-# librería, la app sigue funcionando y solo se desactiva esa capa.
+# [MODIFICADO] Importar StripePattern para el achurado diagonal de Islas de Calor
+try:
+    from folium.plugins import StripePattern
+
+    TIENE_STRIPE_PATTERN = True
+except Exception:
+    TIENE_STRIPE_PATTERN = False
+
+# Estaciones RedMeteo
 try:
     from scripts.estaciones_redmeteo import (
         agregar_estaciones,
@@ -43,19 +47,46 @@ except Exception:
 
 st.set_page_config(page_title="Ruta del Calor", page_icon="🔥", layout="wide")
 
-DIR_PROCESSED = Path(__file__).parent / "data" / "processed"
+st.markdown(
+    """
+    <style>
+    .block-container {
+        padding-top: 2.8rem;
+        padding-bottom: 1.5rem;
+    }
 
-# Margen (en metros) alrededor de las comunas elegidas para buscar estaciones
+    div[data-testid="stMetric"] {
+        background-color: #1e222a;
+        border: 1px solid #313642;
+        border-left: 4px solid #f16913;
+        border-radius: 10px;
+        padding: 12px 16px;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+    }
+
+    iframe[title="streamlit_folium.st_folium"] {
+        border-radius: 12px;
+        border: 1px solid #313642;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+    }
+
+    section[data-testid="stSidebar"] {
+        border-right: 1px solid #2b303b;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+DIR_PROCESSED = Path(__file__).parent / "data" / "processed"
 ESTACIONES_BUFFER_M = 0
 
-# Comunas disponibles: nombre que se muestra -> prefijo de los archivos
 COMUNAS = {
     "Pudahuel": "pudahuel",
     "Cerro Navia": "cerro_navia",
     "Cerrillos": "cerrillos",
     "Renca": "renca",
 }
-
 
 ESRI_IMAGEN = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 ESRI_NOMBRES = "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"
@@ -85,15 +116,12 @@ COLORES_REFUGIO = {
 }
 
 
-
 def ruta_datos(slug: str, sufijo: str = "") -> Path:
-    """data/processed/<slug>.geojson  o  data/processed/<slug>_<sufijo>.geojson"""
     nombre = f"{slug}_{sufijo}.geojson" if sufijo else f"{slug}.geojson"
     return DIR_PROCESSED / nombre
 
 
 def normalizar(texto: str) -> str:
-    """Minúsculas y sin tildes, para comparar nombres de comuna."""
     sin_tildes = unicodedata.normalize("NFD", str(texto))
     sin_tildes = "".join(c for c in sin_tildes if unicodedata.category(c) != "Mn")
     return sin_tildes.lower()
@@ -102,7 +130,6 @@ def normalizar(texto: str) -> str:
 # ---------------------------------------------------------------- Carga de datos
 @st.cache_data
 def cargar_limite(ruta: str, nombre_comuna: str):
-    """Lee el GeoJSON y se queda con la comuna pedida (acepta archivo con varias comunas)."""
     with open(ruta, encoding="utf-8") as f:
         data = json.load(f)
     feats = data["features"] if data.get("type") == "FeatureCollection" else [data]
@@ -114,14 +141,13 @@ def cargar_limite(ruta: str, nombre_comuna: str):
         if buscado in texto:
             elegidas.append(ft)
     if not elegidas and len(feats) == 1:
-        elegidas = feats  # archivo ya filtrado y sin atributos
+        elegidas = feats
     if not elegidas:
         return None
     return {"type": "FeatureCollection", "features": elegidas}
 
 
 def geometria_limite(nombre: str):
-    """Devuelve (geometria, geojson_dict) del límite de una comuna, o None si no se puede."""
     ruta = ruta_datos(COMUNAS[nombre])
     if not ruta.exists():
         return None
@@ -131,7 +157,7 @@ def geometria_limite(nombre: str):
     geom = unary_union([shape(f["geometry"]) for f in fc["features"]])
     minx, miny, maxx, maxy = geom.bounds
     if max(abs(minx), abs(maxx)) > 180 or max(abs(miny), abs(maxy)) > 90:
-        return None  # coordenadas proyectadas (UTM), no sirven
+        return None
     return geom, fc
 
 
@@ -147,13 +173,11 @@ def cargar_censo_real(ruta: str):
 
 @st.cache_data
 def cargar_refugios(ruta: str):
-    """Lista de puntos de refugio."""
     with open(ruta, encoding="utf-8") as f:
         return json.load(f)["features"]
 
 
 def datos_comuna(nombre: str):
-    """Todos los datos disponibles de una comuna (None en lo que falte)."""
     limite = geometria_limite(nombre)
     if limite is None:
         return None
@@ -170,44 +194,95 @@ def datos_comuna(nombre: str):
     }
 
 
+# [MODIFICADO AQUÍ!] Renderizado único GeoJSON + limpieza de "Sin nombre"
 def agregar_refugios(mapa, features, categorias_visibles):
-    """Dibuja un círculo de color por cada refugio de las categorías elegidas."""
+    """Dibuja los refugios filtrados en una sola capa GeoJson para evitar lentitud."""
+    filtrados = []
     for ft in features:
-        p = ft["properties"]
-        if p["categoria"] not in categorias_visibles:
+        p = dict(ft["properties"])
+        cat = p.get("categoria", "Otro")
+        if cat not in categorias_visibles:
             continue
-        lon, lat = ft["geometry"]["coordinates"]
+
+        nombre_raw = str(p.get("nombre") or "").strip()
+        es_sin_nombre = (
+            not nombre_raw
+            or "sin nombre" in nombre_raw.lower()
+            or nombre_raw.lower() in {"none", "nan"}
+        )
+        nombre_limpio = cat if es_sin_nombre else nombre_raw
+
         nota = (
             "<br><i>Nombre aproximado: no está registrado en OpenStreetMap</i>"
-            if p.get("nombre_inferido")
+            if (p.get("nombre_inferido") and not es_sin_nombre)
             else ""
         )
-        folium.CircleMarker(
-            location=[lat, lon],
-            radius=6,
-            color="white",
-            weight=1,
-            fill=True,
-            fill_color=COLORES_REFUGIO.get(p["categoria"], "#555555"),
-            fill_opacity=0.95,
-            tooltip=p["nombre"],
-             popup=folium.Popup(
-                f"<b>{p['nombre']}</b><br>{p['categoria']}{nota}", max_width=250
-            ),
-        ).add_to(mapa)
+        # Evita repetir "Parque / plaza" dos veces si no tenía nombre propio
+        subtitulo = f"<br>{cat}" if nombre_limpio.lower() != cat.lower() else ""
+
+        p["nombre_mostrar"] = nombre_limpio
+        p["popup_html"] = f"<b>{nombre_limpio}</b>{subtitulo}{nota}"
+
+        filtrados.append({
+            "type": "Feature",
+            "geometry": ft["geometry"],
+            "properties": p,
+        })
+
+    if not filtrados:
+        return
+
+    fc_refugios = {"type": "FeatureCollection", "features": filtrados}
+
+    def estilo_refugio(feature):
+        cat = feature["properties"].get("categoria", "")
+        return {
+            "radius": 6,
+            "color": "white",
+            "weight": 1,
+            "fill": True,
+            "fillColor": COLORES_REFUGIO.get(cat, "#555555"),
+            "fillOpacity": 0.95,
+        }
+
+    folium.GeoJson(
+        fc_refugios,
+        name="Puntos de refugio",
+        marker=folium.CircleMarker(),
+        style_function=estilo_refugio,
+        tooltip=folium.GeoJsonTooltip(fields=["nombre_mostrar"], labels=False),
+        popup=folium.GeoJsonPopup(fields=["popup_html"], labels=False, max_width=250),
+    ).add_to(mapa)
+
+
+# [MODIFICADO AQUÍ!] Paleta naranjo a rojo profundo enfocada desde los 26 °C
+def nivel_temperatura(t: float) -> str:
+    if t >= 36:
+        return "critico"
+    if t >= 33:
+        return "muy_alto"
+    if t >= 30:
+        return "alto"
+    if t >= 26:
+        return "moderado"
+    return "bajo"
 
 
 def color_por_temperatura(t: float) -> str:
-    if t >= 36:
-        return "#d7191c"  # Crítico / Rojo
-    if t >= 33:
-        return "#f46d43"  # Alto / Naranja
-    return "#fdae61"      # Moderado / Amarillo
+    nivel = nivel_temperatura(t)
+    colores = {
+        "critico": "#99000d",   # Rojo profundo (≥ 36 °C)
+        "muy_alto": "#cb181d",  # Rojo intenso (33 – 36 °C)
+        "alto": "#f16913",      # Naranjo intenso (30 – 33 °C)
+        "moderado": "#fd8d3c",  # Naranjo claro (26 – 30 °C)
+        "bajo": "#fed976",      # Cálido suave (< 26 °C)
+    }
+    return colores[nivel]
 
 
 # ---------------------------------------------------------------- Panel lateral (parte 1)
 st.sidebar.title("🔥 Ruta del Calor")
-st.sidebar.caption("MVP Sprint 1 · Pudahuel, Cerro Navia, Cerrillos y Renca")
+st.sidebar.caption("Visor Territorial · Pudahuel, Cerro Navia, Cerrillos y Renca")
 
 elegidas = st.sidebar.multiselect(
     "Comunas",
@@ -225,7 +300,6 @@ for nombre in elegidas:
     else:
         datos[nombre] = d
 
-# Se juntan los datos de todas las comunas elegidas en una sola tabla / lista
 censos = []
 refugios = []
 for d in datos.values():
@@ -250,13 +324,23 @@ hay_comunas = len(datos) > 0
 # ---------------------------------------------------------------- Panel lateral (parte 2)
 st.sidebar.markdown("### Capas")
 
-# Las capas de datos arrancan apagadas; solo se bloquean si hay comunas elegidas sin esos datos
 ver_limite = st.sidebar.checkbox("Límite comunal", value=True)
 ver_termico = st.sidebar.checkbox(
-    "Islas de Calor (Temperatura LST)",
+    "Islas de Calor (Temperatura LST verano)",
     value=False,
     disabled=hay_comunas and not tiene_censo,
 )
+
+# [MODIFICADO AQUÍ!] Selector de estilo visual para Isla de Calor (Achurado vs Translúcido)
+estilo_calor = "Achurado diagonal"
+if ver_termico:
+    estilo_calor = st.sidebar.radio(
+        "Estilo Isla de Calor",
+        ["Achurado diagonal", "Relleno translúcido"],
+        index=0,
+        help="El achurado permite leer la capa demográfica debajo sin mezclar colores.",
+    )
+
 ver_mayores = st.sidebar.checkbox(
     "Demografía / Población > 60 años",
     value=False,
@@ -268,12 +352,10 @@ ver_refugios = st.sidebar.checkbox(
     disabled=hay_comunas and not tiene_refugios,
 )
 
-# Por seguridad: ninguna capa de datos se activa si no hay archivos para lo elegido
 ver_termico = ver_termico and tiene_censo
 ver_mayores = ver_mayores and tiene_censo
 ver_refugios = ver_refugios and tiene_refugios
 
-# Tipos de refugio: al activar la capa salen todos (sin filtro); la persona puede quitar
 categorias_elegidas = []
 if ver_refugios:
     todas_las_categorias = sorted({ft["properties"]["categoria"] for ft in refugios})
@@ -284,12 +366,12 @@ if ver_refugios:
         key="cat_" + "_".join(COMUNAS[n] for n in datos),
     )
 
-# Estaciones meteorológicas (RedMeteo): apagada al abrir; necesita comunas elegidas
+# [MODIFICADO AQUÍ!] Etiqueta explícita indicando que RedMeteo es temperatura actual en vivo
 ver_estaciones = st.sidebar.checkbox(
-    "Estaciones meteorológicas (RedMeteo)",
+    "Estaciones RedMeteo (Temp. actual en vivo)",
     value=False,
     disabled=not (hay_comunas and ESTACIONES_DISPONIBLES),
-    help="Temperatura del aire medida por estaciones aficionadas (datos no oficiales). "
+    help="Temperatura del aire en tiempo real medida por estaciones aficionadas (no representa olas de calor históricas). "
     "Elige primero una o más comunas.",
 )
 ver_estaciones = ver_estaciones and hay_comunas and ESTACIONES_DISPONIBLES
@@ -317,7 +399,6 @@ if ver_estaciones:
             f"(+{ESTACIONES_BUFFER_M // 1000} km)."
         )
 
-# Avisos de datos faltantes
 for nombre, d in datos.items():
     faltan = []
     if d["censo"] is None:
@@ -330,7 +411,7 @@ for nombre, d in datos.items():
 estilo_base = st.sidebar.selectbox("Mapa base", OPCIONES_BASE)
 es_satelite = estilo_base.startswith("Satélite")
 
-# Filtro de calor: arranca en el mínimo de los datos, o sea, sin filtrar nada
+# [MODIFICADO AQUÍ!] Filtro de calor inicia en 26.0 °C por defecto
 st.sidebar.markdown("### Filtro de Calor")
 if tiene_censo:
     t_validas = gdf_censo.loc[gdf_censo["temp_promedio"] > 0, "temp_promedio"]
@@ -340,11 +421,13 @@ if tiene_censo:
         t_hi = t_lo + 1.0
 else:
     t_lo, t_hi = 25.0, 42.0
+
+valor_inicial_temp = 26.0 if (t_lo <= 26.0 < t_hi) else t_lo
 temp_min = st.sidebar.slider(
     "Temperatura mínima (°C)",
     min_value=t_lo,
     max_value=t_hi,
-    value=t_lo,
+    value=valor_inicial_temp,
     step=0.5,
     disabled=not ver_termico,
 )
@@ -352,12 +435,11 @@ temp_min = st.sidebar.slider(
 if tiene_censo:
     st.sidebar.markdown("---")
     st.sidebar.info(
-        "⚠️ Datos actualizados con temperatura satelital real LST (Landsat 8) "
-        "y demografía del Censo 2024 (INE)."
+        "🌡️ **Isla de Calor:** Temperatura superficial de verano (Landsat 8).\n\n"
+        "📡 **RedMeteo:** Temperatura del aire actual en vivo."
     )
 
 # ---------------------------------------------------------------- Mapa
-# Encuadre: las comunas elegidas o, si no hay ninguna, las cuatro juntas
 if hay_comunas:
     geom_vista = unary_union([d["geom"] for d in datos.values()])
 else:
@@ -388,7 +470,6 @@ if es_satelite:
             overlay=True, max_zoom=19,
         ).add_to(mapa)
 
-
 minx, miny, maxx, maxy = geom_vista.bounds
 mapa.fit_bounds([[miny, minx], [maxy, maxx]])
 
@@ -407,44 +488,29 @@ if ver_limite:
             tooltip=f"Comuna de {d['nombre']}",
         ).add_to(mapa)
 
-# --- CAPA 1: Islas de Calor (Temperatura Satelital LST) ---
-gdf_filtrado = None
-if ver_termico:
-    gdf_filtrado = gdf_censo[gdf_censo["temp_promedio"] >= temp_min]
-    if not gdf_filtrado.empty:
-        capa_termica = folium.FeatureGroup(name="Islas de Calor (LST)")
-        folium.GeoJson(
-            gdf_filtrado[["comuna", "MANZENT", "temp_promedio", "geometry"]],
-            name="Manzanas Térmicas",
-            style_function=lambda feature: {
-                "fillColor": color_por_temperatura(feature["properties"]["temp_promedio"]),
-                "color": "#333333",
-                "weight": 0.3,
-                "fillOpacity": 0.75,
-            },
-            tooltip=folium.GeoJsonTooltip(
-                fields=["comuna", "MANZENT", "temp_promedio"],
-                aliases=["Comuna:", "Manzana:", "Temp. Promedio (°C):"],
-                localize=True,
-            ),
-        ).add_to(capa_termica)
-        capa_termica.add_to(mapa)
-
-# --- CAPA 2: Demografía / Adultos Mayores (Censo 2024), color según cantidad ---
+# [MODIFICADO AQUÍ!] CAPA 1 (ABAJO): Demografía / Adultos Mayores (Censo 2024)
+# Se dibuja primero para quedar debajo de Islas de Calor
 if ver_mayores:
     valores = gdf_censo["n_edad_60_mas"].fillna(0)
     positivos = valores[valores > 0]
-    # Tope en el percentil 95 para que unas pocas manzanas extremas no aplasten la escala
     tope = max(float(positivos.quantile(0.95)), 2.0) if not positivos.empty else 2.0
     escala = cm.LinearColormap(["#deebf7", "#6baed6", "#08306b"], vmin=1, vmax=tope)
 
     def estilo_censo(feature):
         n = feature["properties"].get("n_edad_60_mas") or 0
         if n <= 0:
-            return {"fillColor": "transparent", "color": "#2b5c8f",
-                    "weight": 0.4, "fillOpacity": 0}
-        return {"fillColor": escala(min(n, tope)), "color": "#2b5c8f",
-                "weight": 0.4, "fillOpacity": 0.75}
+            return {
+                "fillColor": "transparent",
+                "color": "#2b5c8f",
+                "weight": 0.4,
+                "fillOpacity": 0,
+            }
+        return {
+            "fillColor": escala(min(n, tope)),
+            "color": "#2b5c8f",
+            "weight": 0.4,
+            "fillOpacity": 0.80,
+        }
 
     capa_censo = folium.FeatureGroup(name="Adultos Mayores (Censo)")
     folium.GeoJson(
@@ -462,28 +528,91 @@ if ver_mayores:
     ).add_to(capa_censo)
     capa_censo.add_to(mapa)
 
-# --- CAPA 3: Puntos de refugio (encima de las capas de polígonos) ---
+# [MODIFICADO AQUÍ!] CAPA 2 (ENCIMA): Islas de Calor con achurado diagonal o translúcido
+gdf_filtrado = None
+if ver_termico:
+    gdf_filtrado = gdf_censo[gdf_censo["temp_promedio"] >= temp_min]
+    if not gdf_filtrado.empty:
+        usar_achurado = (estilo_calor == "Achurado diagonal") and TIENE_STRIPE_PATTERN
+        patrones_calor = {}
+
+        if usar_achurado:
+            # A mayor temperatura, franjas más gruesas y juntas (mayor densidad)
+            configs_patron = {
+                "critico": {"color": "#99000d", "weight": 3, "space_weight": 3},
+                "muy_alto": {"color": "#cb181d", "weight": 2.5, "space_weight": 4.5},
+                "alto": {"color": "#f16913", "weight": 2, "space_weight": 6},
+                "moderado": {"color": "#fd8d3c", "weight": 1.5, "space_weight": 8},
+                "bajo": {"color": "#fed976", "weight": 1, "space_weight": 10},
+            }
+            for nivel, cfg in configs_patron.items():
+                patron = StripePattern(
+                    angle=-45,
+                    weight=cfg["weight"],
+                    space_weight=cfg["space_weight"],
+                    color=cfg["color"],
+                    opacity=0.95,
+                )
+                patron.add_to(mapa)
+                patrones_calor[nivel] = patron
+
+        def estilo_termico(feature):
+            t = feature["properties"]["temp_promedio"]
+            nivel = nivel_temperatura(t)
+            color = color_por_temperatura(t)
+            if usar_achurado:
+                return {
+                    "fillPattern": patrones_calor[nivel],
+                    "color": color,
+                    "weight": 0.6,
+                    "fillOpacity": 1.0,
+                }
+            # Modo translúcido (más transparente si Demografía está activa abajo)
+            opacidad = 0.45 if ver_mayores else 0.72
+            return {
+                "fillColor": color,
+                "color": "#444444",
+                "weight": 0.4,
+                "fillOpacity": opacidad,
+            }
+
+        capa_termica = folium.FeatureGroup(name="Islas de Calor (LST)")
+        folium.GeoJson(
+            gdf_filtrado[["comuna", "MANZENT", "temp_promedio", "geometry"]],
+            name="Manzanas Térmicas",
+            style_function=estilo_termico,
+            tooltip=folium.GeoJsonTooltip(
+                fields=["comuna", "MANZENT", "temp_promedio"],
+                aliases=["Comuna:", "Manzana:", "Temp. Promedio (°C):"],
+                localize=True,
+            ),
+        ).add_to(capa_termica)
+        capa_termica.add_to(mapa)
+
+# --- CAPA 3: Puntos de refugio ---
 if ver_refugios and categorias_elegidas:
     agregar_refugios(mapa, refugios, categorias_elegidas)
 
-# --- CAPA 4: Estaciones meteorológicas RedMeteo (al final, quedan encima de todo) ---
+# --- CAPA 4: Estaciones meteorológicas RedMeteo ---
 if ver_estaciones and estaciones is not None:
     if estaciones:
         agregar_estaciones(mapa, estaciones)
     mapa.get_root().html.add_child(folium.Element(leyenda_estaciones_html()))
 
-# --- Leyenda de temperatura / población (solo de las capas activas) ---
+# [MODIFICADO AQUÍ!] Leyenda actualizada con gama naranjo-rojo desde 26 °C
 partes_leyenda = []
 if ver_termico:
+    etiqueta_estilo = " (achurado)" if estilo_calor == "Achurado diagonal" else ""
     partes_leyenda.append(
-        "<b>Temperatura Satelital LST</b><br>"
-        '<span style="color:#d7191c">■</span> ≥ 36 °C (Crítico)<br>'
-        '<span style="color:#f46d43">■</span> 33 – 36 °C (Alto)<br>'
-        '<span style="color:#fdae61">■</span> &lt; 33 °C (Moderado)'
+        f"<b>Isla de Calor LST (verano){etiqueta_estilo}</b><br>"
+        '<span style="color:#99000d">■</span> ≥ 36 °C (Crítico)<br>'
+        '<span style="color:#cb181d">■</span> 33 – 36 °C (Muy alto)<br>'
+        '<span style="color:#f16913">■</span> 30 – 33 °C (Alto)<br>'
+        '<span style="color:#fd8d3c">■</span> 26 – 30 °C (Moderado)'
     )
 if ver_mayores:
     partes_leyenda.append(
-        "<b>Población &gt; 60 años</b> (por manzana)<br>"
+        "<b>Población > 60 años</b> (por manzana)<br>"
         '<div style="width:140px;height:10px;background:linear-gradient(to right,#deebf7,#6baed6,#08306b);"></div>'
         '<div style="display:flex;justify-content:space-between;width:140px;font-size:11px;"><span>pocas</span><span>muchas</span></div>'
     )
@@ -497,7 +626,6 @@ if partes_leyenda:
     )
     mapa.get_root().html.add_child(folium.Element(leyenda))
 
-# --- Leyenda de refugios (esquina inferior derecha, solo categorías visibles) ---
 if ver_refugios and categorias_elegidas:
     filas_leyenda = "".join(
         f'<span style="color:{COLORES_REFUGIO.get(c, "#555555")}">●</span> {c}<br>'
@@ -513,7 +641,6 @@ if ver_refugios and categorias_elegidas:
 """
     mapa.get_root().html.add_child(folium.Element(leyenda_refugios))
 
-# Quitar el borde negro de foco al hacer clic en polígonos
 estilo_sin_borde = """
 <style>
 .leaflet-interactive:focus,
@@ -530,7 +657,6 @@ st.title("Ruta del Calor – Visor territorial")
 st.caption(
     "Islas de calor urbano y vulnerabilidad social · "
     + (", ".join(datos) if hay_comunas else "Pudahuel, Cerro Navia, Cerrillos y Renca")
-    + " (MVP)"
 )
 
 if not hay_comunas:
@@ -562,7 +688,12 @@ c2.metric("Temp. máxima", temp_max_val)
 c3.metric("Temp. promedio", temp_prom_val)
 c4.metric("Refugios visibles", n_refugios_visibles)
 
-clave_mapa = "mapa_" + ("_".join(COMUNAS[n] for n in datos) if hay_comunas else "todas")
+# [MODIFICADO AQUÍ!] Incluir estilo_calor en la key para que el mapa se redibuje al cambiar entre achurado y translúcido
+clave_mapa = (
+    "mapa_"
+    + ("_".join(COMUNAS[n] for n in datos) if hay_comunas else "todas")
+    + f"_{estilo_calor}"
+)
 st_folium(mapa, width=None, height=600, returned_objects=[], key=clave_mapa)
 
 with st.expander("Fuente y fecha de los datos"):
@@ -570,14 +701,14 @@ with st.expander("Fuente y fecha de los datos"):
     st.write(
         "**Población:** datos demográficos reales extraídos de la cartografía de manzanas "
         "del Censo 2024 (INE).\n\n"
-        "**Temperatura:** Superficie Terrestre (LST) extraída de imágenes satelitales "
-        "Landsat 8 de verano a través de Google Earth Engine. Es temperatura de la "
-        "superficie (no del aire) a la hora de paso del satélite (media mañana)."
+        "**Temperatura Isla de Calor (LST):** Superficie Terrestre extraída de imágenes satelitales "
+        "Landsat 8 de verano a través de Google Earth Engine. Representa el comportamiento térmico "
+        "histórico de verano (no la temperatura del momento)."
     )
     st.write("**Refugios:** OpenStreetMap (colaborativo, puede estar incompleto).")
     st.write(
-        "**Estaciones meteorológicas:** Red Meteorológica Aficionada de Chile. (2019). "
+        "**Estaciones meteorológicas (en vivo):** Red Meteorológica Aficionada de Chile. (2019). "
         "Sitio web RedMeteo. Red Ciudadana De Estaciones Meteorológicas. "
         f"Consultado {datetime.now():%d-%m-%Y}, desde https://www.redmeteo.cl/. "
-        "Datos no oficiales. Es temperatura del aire, medida en vivo."
+        "Datos no oficiales. Es temperatura del aire medida en tiempo real."
     )
