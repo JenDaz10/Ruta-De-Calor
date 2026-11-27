@@ -56,6 +56,19 @@ COMUNAS = {
     "Renca": "renca",
 }
 
+
+ESRI_IMAGEN = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+ESRI_NOMBRES = "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"
+ESRI_ATTR = "Imágenes © Esri, Maxar, Earthstar Geographics"
+
+OPCIONES_BASE = [
+    "OpenStreetMap",
+    "CartoDB positron",
+    "CartoDB dark_matter",
+    "Satélite",
+    "Satélite con nombres",
+]
+
 COLORES_REFUGIO = {
     "Hospital": "#d62728",
     "Clínica / Cesfam": "#e377c2",
@@ -70,6 +83,7 @@ COLORES_REFUGIO = {
     "Parque / plaza": "#2ca02c",
     "Recinto deportivo": "#006d2c",
 }
+
 
 
 def ruta_datos(slug: str, sufijo: str = "") -> Path:
@@ -163,6 +177,11 @@ def agregar_refugios(mapa, features, categorias_visibles):
         if p["categoria"] not in categorias_visibles:
             continue
         lon, lat = ft["geometry"]["coordinates"]
+        nota = (
+            "<br><i>Nombre aproximado: no está registrado en OpenStreetMap</i>"
+            if p.get("nombre_inferido")
+            else ""
+        )
         folium.CircleMarker(
             location=[lat, lon],
             radius=6,
@@ -172,8 +191,8 @@ def agregar_refugios(mapa, features, categorias_visibles):
             fill_color=COLORES_REFUGIO.get(p["categoria"], "#555555"),
             fill_opacity=0.95,
             tooltip=p["nombre"],
-            popup=folium.Popup(
-                f"<b>{p['nombre']}</b><br>{p['categoria']}", max_width=250
+             popup=folium.Popup(
+                f"<b>{p['nombre']}</b><br>{p['categoria']}{nota}", max_width=250
             ),
         ).add_to(mapa)
 
@@ -308,9 +327,8 @@ for nombre, d in datos.items():
     if faltan:
         st.sidebar.warning(f"{nombre}: todavía no hay datos de {' ni de '.join(faltan)}.")
 
-estilo_base = st.sidebar.selectbox(
-    "Mapa base", ["OpenStreetMap", "CartoDB positron", "CartoDB dark_matter"]
-)
+estilo_base = st.sidebar.selectbox("Mapa base", OPCIONES_BASE)
+es_satelite = estilo_base.startswith("Satélite")
 
 # Filtro de calor: arranca en el mínimo de los datos, o sea, sin filtrar nada
 st.sidebar.markdown("### Filtro de Calor")
@@ -357,11 +375,24 @@ centro = geom_vista.centroid
 mapa = folium.Map(
     location=[centro.y, centro.x],
     zoom_start=12,
-    tiles=estilo_base,
+    tiles=None if es_satelite else estilo_base,
     control_scale=True,
 )
+if es_satelite:
+    folium.TileLayer(
+        tiles=ESRI_IMAGEN, attr=ESRI_ATTR, name="Satélite", max_zoom=19
+    ).add_to(mapa)
+    if estilo_base == "Satélite con nombres":
+        folium.TileLayer(
+            tiles=ESRI_NOMBRES, attr=ESRI_ATTR, name="Nombres",
+            overlay=True, max_zoom=19,
+        ).add_to(mapa)
+
+
 minx, miny, maxx, maxy = geom_vista.bounds
 mapa.fit_bounds([[miny, minx], [maxy, maxx]])
+
+color_limite = "#ffff00" if es_satelite else "#222222"
 
 if ver_limite:
     for d in datos.values():
@@ -369,7 +400,7 @@ if ver_limite:
             d["fc"],
             name=f"Límite {d['nombre']}",
             style_function=lambda _: {
-                "color": "#222222",
+                "color": color_limite,
                 "weight": 3,
                 "fillOpacity": 0.03,
             },

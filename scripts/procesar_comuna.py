@@ -17,6 +17,7 @@ import os
 import sys
 import time
 import unicodedata
+import math
 from pathlib import Path
 
 import geopandas as gpd
@@ -248,7 +249,7 @@ CATEGORIAS = {
 def construir_consulta(bbox):
     s, w, n, e = bbox
     partes = "".join(f'nwr["{k}"="{v}"]({s},{w},{n},{e});' for (k, v) in CATEGORIAS)
-    return f"[out:json][timeout:90];({partes});out center tags;"
+    return f"[out:json][timeout:90];({partes});out center tags bb;"
 
 
 def descargar_overpass(consulta, rondas=3):
@@ -279,6 +280,35 @@ def categoria_de(tags):
             return nombre
     return None
 
+UMBRAL_PLAZA_M2 = 20000  # menos de 2 ha -> "Plaza"; más -> "Parque"
+
+
+def area_aprox_m2(el):
+    b = el.get("bounds")
+    if not b:
+        return None
+    lat_m = (b["maxlat"] - b["minlat"]) * 111_320
+    lon_m = (b["maxlon"] - b["minlon"]) * 111_320 * math.cos(math.radians(b["minlat"]))
+    return lat_m * lon_m
+
+
+def nombre_de(tags, cat, area):
+    """Devuelve (nombre, es_inferido)."""
+    for clave in ("name", "official_name", "alt_name", "short_name"):
+        if tags.get(clave):
+            return tags[clave], False
+
+    if cat == "Parque / plaza":
+        base = "Parque" if (area is not None and area >= UMBRAL_PLAZA_M2) else "Plaza"
+    else:
+        base = cat.split(" / ")[0]
+
+    calle = tags.get("addr:street")
+    if calle:
+        num = tags.get("addr:housenumber", "")
+        return f"{base} en {calle} {num}".strip(), True
+    return f"{base} (sin nombre)", True
+
 
 def paso_refugios(slug: str) -> None:
     limite = PROCESSED / f"{slug}.geojson"
@@ -294,29 +324,39 @@ def paso_refugios(slug: str) -> None:
     elementos = descargar_overpass(construir_consulta((miny, minx, maxy, maxx)))
     print(f"   Elementos recibidos: {len(elementos)}")
 
+
     filas = []
     for el in elementos:
         tags = el.get("tags", {})
         cat = categoria_de(tags)
         if cat is None:
             continue
+
         if el["type"] == "node":
             lat, lon = el["lat"], el["lon"]
         else:
             centro = el.get("center")
+            if not centro and el.get("bounds"):
+                b = el["bounds"]
+                centro = {
+                    "lat": (b["minlat"] + b["maxlat"]) / 2,
+                    "lon": (b["minlon"] + b["maxlon"]) / 2,
+                }
             if not centro:
                 continue
             lat, lon = centro["lat"], centro["lon"]
+
+        nombre, inferido = nombre_de(tags, cat, area_aprox_m2(el))
         filas.append(
             {
-                "nombre": tags.get("name", "(sin nombre)"),
+                "nombre": nombre,
+                "nombre_inferido": inferido,
                 "categoria": cat,
                 "lat": round(lat, 6),
                 "lon": round(lon, 6),
                 "geometry": Point(lon, lat),
             }
         )
-
     gdf = gpd.GeoDataFrame(filas, geometry="geometry", crs=4326)
     gdf = gdf.drop_duplicates(subset=["nombre", "categoria", "lat", "lon"])
 
@@ -358,6 +398,8 @@ def main() -> None:
     parser.add_argument("comunas", nargs="*", help="Nombres de comuna")
     parser.add_argument("--nuevas", action="store_true", help="Cerro Navia, Cerrillos y Renca")
     parser.add_argument("--forzar", action="store_true", help="Volver a bajar la temperatura")
+    parser.add_argument("--solo-refugios", action="store_true",
+                        help="Regenera solo los refugios (no toca censo ni temperatura)")
     args = parser.parse_args()
 
     por_norm = {normalizar(k): k for k in COMUNAS}
@@ -374,13 +416,16 @@ def main() -> None:
     resultados = {}
     for nombre in pedidas:
         try:
-            procesar(nombre, args.forzar)
+            if args.solo_refugios:
+                print(f"\n=== {nombre}: solo refugios ===")
+                paso_refugios(COMUNAS[nombre])
+            else:
+                procesar(nombre, args.forzar)
             resultados[nombre] = "OK"
-        except Exception as err:  # seguimos con la siguiente comuna
+        except Exception as err:
             resultados[nombre] = f"ERROR: {err}"
             print(f"\n[ERROR en {nombre}] {err}")
         time.sleep(2)
-
     print("\n=== Resumen ===")
     for nombre, estado in resultados.items():
         print(f"{nombre}: {estado}")
