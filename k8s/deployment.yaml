@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ruta-del-calor
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ruta-del-calor
+  template:
+    metadata:
+      labels:
+        app: ruta-del-calor
+    spec:
+      imagePullSecrets:
+        - name: gitlab-registry
+      containers:
+        - name: ruta-del-calor
+          image: PLACEHOLDER_IMAGE
+          ports:
+            - name: http
+              containerPort: 8501
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi

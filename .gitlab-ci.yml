@@ -1,0 +1,85 @@
+stages:
+  - build
+  - deploy
+
+variables:
+  APP_NAME: "ruta-del-calor"
+  IMAGE_TAG: "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}"
+  KANIKO_IMAGE: "gcr.io/kaniko-project/executor:v1.23.2-debug"
+  KUBECTL_IMAGE: "alpine/k8s:1.31.14"
+
+build:
+  stage: build
+  tags:
+    - k8s
+  image:
+    name: "${KANIKO_IMAGE}"
+    entrypoint: [""]
+  script:
+    - mkdir -p /kaniko/.docker
+    - |
+      printf '{"auths":{"%s":{"username":"%s","password":"%s"}}}\n' \
+        "${CI_REGISTRY}" \
+        "${CI_REGISTRY_USER}" \
+        "${CI_REGISTRY_PASSWORD}" \
+        > /kaniko/.docker/config.json
+    - |
+      /kaniko/executor \
+        --context "${CI_PROJECT_DIR}" \
+        --dockerfile "${CI_PROJECT_DIR}/Dockerfile" \
+        --destination "${IMAGE_TAG}" \
+        --cache=true
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+deploy:
+  stage: deploy
+  tags:
+    - k8s
+  image:
+    name: "${KUBECTL_IMAGE}"
+    entrypoint: [""]
+  needs:
+    - build
+  resource_group: deploy
+  script:
+    - |
+      : "${KUBE_SERVER:?Falta la variable KUBE_SERVER}"
+      : "${KUBE_CA_CERT:?Falta la variable KUBE_CA_CERT}"
+      : "${KUBE_TOKEN:?Falta KUBE_TOKEN (revisa que main sea rama protegida)}"
+      : "${KUBE_NAMESPACE:?Falta KUBE_NAMESPACE}"
+      : "${DEPLOY_TOKEN_USERNAME:?Falta DEPLOY_TOKEN_USERNAME}"
+      : "${DEPLOY_TOKEN_PASSWORD:?Falta DEPLOY_TOKEN_PASSWORD (revisa que main sea rama protegida)}"
+    - |
+      printf '%s' "${KUBE_CA_CERT}" > /tmp/ca.crt
+      kubectl config set-cluster k8s \
+        --server="${KUBE_SERVER}" \
+        --certificate-authority=/tmp/ca.crt
+      kubectl config set-credentials ci-deployer \
+        --token="${KUBE_TOKEN}"
+      kubectl config set-context k8s \
+        --cluster=k8s \
+        --user=ci-deployer \
+        --namespace="${KUBE_NAMESPACE}"
+      kubectl config use-context k8s
+    - |
+      kubectl create secret docker-registry gitlab-registry \
+        --docker-server="${CI_REGISTRY}" \
+        --docker-username="${DEPLOY_TOKEN_USERNAME}" \
+        --docker-password="${DEPLOY_TOKEN_PASSWORD}" \
+        -n "${KUBE_NAMESPACE}" \
+        --dry-run=client -o yaml | kubectl apply -f -
+    - |
+      sed "s|PLACEHOLDER_IMAGE|${IMAGE_TAG}|g" \
+        k8s/deployment.yaml | kubectl apply -n "${KUBE_NAMESPACE}" -f -
+    - kubectl apply -f k8s/service.yaml -n "${KUBE_NAMESPACE}"
+    - |
+      kubectl rollout status "deployment/${APP_NAME}" -n "${KUBE_NAMESPACE}" --timeout=300s || {
+        echo "El despliegue no terminó a tiempo. Estado actual:"
+        kubectl get pods -n "${KUBE_NAMESPACE}" -o wide
+        kubectl describe pods -n "${KUBE_NAMESPACE}" -l app="${APP_NAME}" | tail -n 40
+        kubectl logs -n "${KUBE_NAMESPACE}" -l app="${APP_NAME}" --tail=50 || true
+        exit 1
+      }
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
